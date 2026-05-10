@@ -8,20 +8,20 @@ The point is to demonstrate that any web server with raw socket access can silen
 
 When a browser hits `GET /`, the server:
 
-1. Reads the client IP from the accepted TCP connection (or `X-Forwarded-For` if behind a proxy/tunnel)
+1. Reads the client IP from `accept()`, or from `X-Forwarded-For` if behind a reverse proxy
 2. Fires ICMP echo probes with TTL=1, 2, ..., N toward that IP
 3. Collects ICMP Time Exceeded replies to reconstruct each hop
 4. Scans the /29 subnet around the client IP for live hosts via ICMP echo
 5. Returns an HTML page with the full route map and discovered neighbors
 
-Traceroute and host discovery run in parallel threads per connection. The browser user receives a normal HTTP response; they have no indication the server performed any of this.
+Traceroute and host discovery run in parallel threads per connection. The browser user receives a normal HTTP response with no indication the server performed any of this.
 
 ## What it reveals
 
 - The client's ISP (reverse DNS on the first public hop)
 - Full routing path with per-hop RTT
 - Which datacenter or IXP the traffic transits
-- Live hosts on the client's /29 subnet block (useful when the client has a public IP, e.g. a VPS or colocated server)
+- Live hosts on the client's /29 subnet (most useful when the client has a public IP)
 
 ## Requirements
 
@@ -36,20 +36,59 @@ make
 sudo setcap cap_net_raw+ep ./traceweb
 ```
 
-`setcap` must be re-applied after every recompile since linking replaces the inode and clears capabilities.
+`setcap` must be re-applied after every recompile since the linker replaces the binary inode and capabilities are tied to the inode.
 
 ## Run
 
+### On a VPS (simplest case)
+
+Deploy the binary, set the capability, run it:
+
 ```
-./traceweb           # listens on :8080
-./traceweb 9090      # custom port
+./traceweb 80
 ```
 
-Logs each connection and prints hop count and discovery results to stdout.
+Anyone who curls or browses to your server's IP gets tracerouted. The client IP comes directly from `accept()` — no tunnel or extra configuration needed.
+
+```
+curl http://<your-vps-ip>/
+```
+
+### Local machine via SSH tunnel
+
+If running on a machine without a public IP, expose it with a zero-install SSH tunnel:
+
+```
+ssh -R 80:localhost:8080 nokey@localhost.run
+```
+
+localhost.run prints a public HTTPS URL. Clients hitting that URL are proxied through localhost, so traceweb reads their real IP from the `X-Forwarded-For` header that localhost.run injects automatically.
+
+```
+curl https://<tunnel-id>.lhr.life/
+```
+
+The code handles both cases transparently — `X-Forwarded-For` is used only when present.
+
+## Files
+
+```
+main.c      entry point, argument parsing
+http.c/.h   TCP server, thread-per-connection, X-Forwarded-For parsing
+trace.c/.h  raw ICMP traceroute engine + /29 host discovery
+render.c/.h HTML response builder
+Makefile
+```
+
+## Notes
+
+ICMP is rate-limited and filtered by many networks. Hops showing `* * *` are routers that drop ICMP TTL-exceeded replies, which is common on backbone and transit links.
+
+The /29 host discovery is most informative when the client has a public IP (VPS, colocated server, no CGNAT). Consumer connections behind CGNAT show the carrier's gateway block rather than the client's actual neighbors.
 
 ## Experiment
 
-Tested by running traceweb on a local machine in Italy (Tiscali ISP), exposing it via a `localhost.run` SSH tunnel, then curling from `tilde.guru` (a public FreeBSD pubnix).
+Tested by running traceweb locally (behind Tiscali ISP, Italy), exposing it via `localhost.run`, then curling from `tilde.guru` — a public FreeBSD pubnix on Vultr.
 
 **Route discovered (local machine → tilde.guru):**
 
@@ -67,9 +106,9 @@ hop  ip                  hostname                              rtt
  14  95.179.178.246      tilde.guru                           146 ms
 ```
 
-Path: Tiscali Italia → GTT Milan → GTT Amsterdam → Vultr (tilde.guru host).
+Path: Tiscali Italia → GTT Milan → GTT Amsterdam → Vultr.
 
-**Adjacent hosts on tilde.guru's /29 (95.179.178.240/29):**
+**Adjacent hosts discovered on tilde.guru's /29 (95.179.178.240/29):**
 
 ```
 95.179.178.241   tahayem.tempurl.host
@@ -78,20 +117,4 @@ Path: Tiscali Italia → GTT Milan → GTT Amsterdam → Vultr (tilde.guru host)
 95.179.178.247   95.179.178.247.vultrusercontent.com
 ```
 
-tilde.guru is on a Vultr VPS block. The /29 contains at least three other live machines, one with a meaningful hostname.
-
-## Files
-
-```
-main.c      entry point, argument parsing
-http.c/.h   TCP server, thread-per-connection, X-Forwarded-For parsing
-trace.c/.h  raw ICMP traceroute engine + /29 host discovery
-render.c/.h HTML response builder
-Makefile
-```
-
-## Notes
-
-The tunnel setup (localhost.run) routes traffic through a proxy, so the TCP source IP seen by accept() is 127.0.0.1. The real client IP is recovered from the `X-Forwarded-For` header injected by the tunnel. On a server with a public IP, no tunnel is needed and the source IP from accept() is used directly.
-
-ICMP is rate-limited and filtered by many networks. Hops showing `* * *` are routers that drop ICMP TTL-exceeded replies, which is common on backbone links.
+tilde.guru sits on a Vultr /29 block with at least three other live machines.
